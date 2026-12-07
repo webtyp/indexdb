@@ -6,5 +6,5 @@ webtyp.com/jsvalue v0.1.6 h1:SegmAO9FRc/A7zZzVVtwi8ylqse6vwrCSSSNPq6XPy0=
 webtyp.com/jsvalue v0.1.6/go.mod h1:EZjDHh5THDAhIwAV3OvsTFRI6KdSjXiuSfT6p662Zpw=
 webtyp.com/model v0.2.30 h1:sBhZyCaSN1XUQ2RONASlxSmCA8TgQzOgSKUs+pP+khY=
 webtyp.com/model v0.2.30/go.mod h1:UQYKPyr+VmirnvSoWNmFgUDAijSlT2x3Ynn/QpUbkoU=
-webtyp.com/storage v0.2.8 h1:v+wstyP1bjSfIgTN/Xoq0JwC0nr7lfbgsXWWYK0a0Ec=
-webtyp.com/storage v0.2.8/go.mod h1:wI7dY1W2M/P6f51as2uSUthPaeE8pmOz9M3NkPfoZXg=
+webtyp.com/storage v0.2.9 h1:l9zmBO4LgGiihPaG3lEVsfyH6X/JLIG6VsXvApdD19Y=
+webtyp.com/storage v0.2.9/go.mod h1:wI7dY1W2M/P6f51as2uSUthPaeE8pmOz9M3NkPfoZXg=
