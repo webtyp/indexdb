@@ -324,6 +324,9 @@ func newAdapter(dbName string) *adapter {
 type compiler struct{}
 
 func (c *compiler) Compile(q storage.Query, m model.Model) (storage.Plan, error) {
+	if (q.Action == storage.ActionReadOne || q.Action == storage.ActionReadAll) && len(q.Columns) == 0 {
+		return storage.Plan{}, storage.ErrReadWithoutColumns
+	}
 	// Our adapter executes queries directly. We can pass the query and model as args in the plan.
 	return storage.Plan{Mode: q.Action, Query: "", Args: []any{q, m}}, nil
 }
