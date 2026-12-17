@@ -5,7 +5,7 @@ package tests_test
 import (
 	"fmt"
 
-	"webtyp.com/indexdb"
+	indexdb "webtyp.com/indexdb/frontend"
 	. "webtyp.com/model"
 	"webtyp.com/storage"
 )

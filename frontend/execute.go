@@ -1,17 +1,14 @@
-//go:build wasm
-
-package indexdb
+package frontend
 
 import (
 	"bytes"
 	"sort"
 	"syscall/js"
 
-	"webtyp.com/await"
 	"webtyp.com/jsvalue"
 
 	"webtyp.com/fmt"
-	. "webtyp.com/model"
+	"webtyp.com/model"
 	"webtyp.com/storage"
 )
 
@@ -22,28 +19,51 @@ const (
 	jsUniquenessReq   = "uniqueness requirements"
 )
 
-type storeGetter func(table, mode string) (js.Value, error)
+// table is one object store as an operation sees it: on its own (directTable) or inside a BeginTx transaction
+// (txTable). Every read and write of execute goes through it, so both see the same rules.
+type table interface {
+	// get answers the stored object of key, js.Undefined() when there is none.
+	get(key js.Value) (js.Value, error)
+	// each calls fn with every stored object until fn answers false.
+	each(fn func(val js.Value) bool) error
+	// write applies the writes together: all of them or none.
+	write(w writes) error
+}
 
-func (d *adapter) executeWithStore(getStore storeGetter, q storage.Query, m Model, factory func() Model, each func(Model), eachJS func(js.Value)) (int64, error) {
+// writes are the changes one operation makes to one table.
+type writes struct {
+	adds []js.Value // new objects: a key already stored is a storage.Duplicate
+	puts []js.Value // objects that replace the stored one of the same key
+	dels []js.Value // keys to remove
+}
+
+// tableOpener answers the table an operation on name works with; fields is the table's schema.
+type tableOpener func(name string, fields []model.Field) (table, error)
+
+func (d *adapter) executeWithTable(open tableOpener, q storage.Query, m model.Model, factory func() model.Model, each func(model.Model), eachJS func(js.Value)) (int64, error) {
+	t, err := open(q.Table, m.Schema())
+	if err != nil {
+		return 0, err
+	}
 	switch q.Action {
 	case storage.ActionCreate:
-		return d.create(getStore, q, m)
+		return create(t, q)
 	case storage.ActionUpdate:
-		return d.update(getStore, q, m)
+		return update(t, q, m)
 	case storage.ActionDelete:
-		return d.delete(getStore, q, m)
+		return remove(t, q, m)
 	case storage.ActionReadOne:
-		return 0, d.readOne(getStore, q, m)
+		return 0, readOne(t, q, m)
 	case storage.ActionReadAll:
-		return 0, d.readAll(getStore, q, factory, each, eachJS)
+		return 0, readAll(t, q, factory, each, eachJS)
 	default:
 		return 0, fmt.Err("Action not implemented")
 	}
 }
 
 // execute implements storage.Adapter for IndexDB.
-func (d *adapter) execute(q storage.Query, m Model, factory func() Model, each func(Model), eachJS func(js.Value)) (int64, error) {
-	return d.executeWithStore(d.getStore, q, m, factory, each, eachJS)
+func (d *adapter) execute(q storage.Query, m model.Model, factory func() model.Model, each func(model.Model), eachJS func(js.Value)) (int64, error) {
+	return d.executeWithTable(d.openDirect, q, m, factory, each, eachJS)
 }
 
 // toJSValue converts a Go column value into a JS value safe to hand to
@@ -66,14 +86,30 @@ func toJSValue(v any) (js.Value, error) {
 	}
 }
 
-func (d *adapter) create(getStore storeGetter, q storage.Query, m Model) (int64, error) {
-	// Establish a "readwrite" transaction block directed at the store mapped via q.Table.
-	store, err := getStore(q.Table, "readwrite")
-	if err != nil {
-		return 0, err
+// pkOf is the name of the primary key field: the object store's keyPath.
+func pkOf(fields []model.Field) string {
+	for _, f := range fields {
+		if f.IsPK() {
+			return f.Name
+		}
 	}
+	return ""
+}
 
-	// Iterate structurally mapping q.Columns and q.Values onto a conventional JavaScript Object
+// byKey answers the key of the single "pk = value" condition of q, ok false when q filters otherwise.
+func byKey(q storage.Query, pk string) (js.Value, bool, error) {
+	if len(q.Conditions) != 1 || q.Conditions[0].Operator() != "=" || q.Conditions[0].Field() != pk {
+		return js.Value{}, false, nil
+	}
+	key, err := toJSValue(q.Conditions[0].Value())
+	return key, err == nil, err
+}
+
+func isConstraintError(msg string) bool {
+	return containsSubstring(msg, jsConstraintError) || containsSubstring(msg, jsKeyExists) || containsSubstring(msg, jsUniquenessReq)
+}
+
+func create(t table, q storage.Query) (int64, error) {
 	data := js.Global().Get("Object").New()
 	for i, col := range q.Columns {
 		jsVal, err := toJSValue(q.Values[i])
@@ -82,269 +118,130 @@ func (d *adapter) create(getStore storeGetter, q storage.Query, m Model) (int64,
 		}
 		data.Set(col, jsVal)
 	}
-
-	// Deploy store.add() and explicitly await its resolution event.
-	req := store.Call("add", data)
-	_, err = await.Request(req)
-	if err != nil {
-		if err.Error() != "" && (containsSubstring(err.Error(), jsConstraintError) || containsSubstring(err.Error(), jsKeyExists) || containsSubstring(err.Error(), jsUniquenessReq)) {
-			return 0, storage.Duplicate(err)
-		}
+	if err := t.write(writes{adds: []js.Value{data}}); err != nil {
 		return 0, err
 	}
 	return 1, nil
 }
 
-func (d *adapter) update(getStore storeGetter, q storage.Query, m Model) (int64, error) {
-	store, err := getStore(q.Table, "readwrite")
+// updated is stored with the columns of q overlaid: a column q does not name keeps its value, and an empty
+// primary key in q never replaces the stored one.
+func updated(stored js.Value, q storage.Query, fields []model.Field, pk string) (js.Value, error) {
+	data, err := copyStored(stored, fields)
 	if err != nil {
-		return 0, err
+		return js.Value{}, err
 	}
-
-	fields := m.Schema()
-	pkName := ""
-	for _, f := range fields {
-		if f.IsPK() {
-			pkName = f.Name
-			break
-		}
-	}
-
-	// Optimize: single PK equality condition (handles updates with direct get and put)
-	if len(q.Conditions) == 1 && q.Conditions[0].Operator() == "=" && q.Conditions[0].Field() == pkName {
-		pkValue := q.Conditions[0].Value()
-		jsKey, err := toJSValue(pkValue)
-		if err != nil {
-			return 0, err
-		}
-		getReq := store.Call("get", jsKey)
-		val, err := await.Request(getReq)
-		if err != nil {
-			return 0, err
-		}
-
-		if !val.Truthy() || val.IsUndefined() {
-			return 0, nil
-		}
-
-		// Overwrite fields
-		data, err := copyStored(val, fields)
-		if err != nil {
-			return 0, err
-		}
-
-		for i, col := range q.Columns {
-			if col == pkName {
-				newVal := q.Values[i]
-				if newVal == "" || newVal == nil || newVal == int(0) || newVal == int64(0) || newVal == float64(0) {
-					continue
-				}
+	for i, col := range q.Columns {
+		if col == pk {
+			newVal := q.Values[i]
+			if newVal == "" || newVal == nil || newVal == int(0) || newVal == int64(0) || newVal == float64(0) {
+				continue
 			}
-			jsVal, err := toJSValue(q.Values[i])
-			if err != nil {
-				return 0, err
-			}
-			data.Set(col, jsVal)
 		}
-
-		putReq := store.Call("put", data)
-		_, err = await.Request(putReq)
+		jsVal, err := toJSValue(q.Values[i])
 		if err != nil {
-			if err.Error() != "" && (containsSubstring(err.Error(), jsConstraintError) || containsSubstring(err.Error(), jsUniquenessReq)) {
-				return 0, storage.Duplicate(err)
-			}
-			return 0, err
+			return js.Value{}, err
 		}
-		return 1, nil
+		data.Set(col, jsVal)
 	}
+	return data, nil
+}
 
-	// For cursors, collect all matching records first to avoid nested AwaitRequest deadlocks
-	type matchRecord struct {
-		val js.Value
+// matching answers the stored objects q selects: by key when q filters by the primary key alone, else by scanning.
+func matching(t table, q storage.Query, pk string) ([]js.Value, error) {
+	key, ok, err := byKey(q, pk)
+	if err != nil {
+		return nil, err
 	}
-	var matched []matchRecord
-
-	req := store.Call("openCursor")
+	if ok {
+		val, err := t.get(key)
+		if err != nil {
+			return nil, err
+		}
+		if val.IsUndefined() || val.IsNull() {
+			return nil, nil
+		}
+		return []js.Value{val}, nil
+	}
+	var out []js.Value
 	var condErr error
-	err = processCursorRequest(req, func(cursor js.Value) bool {
-		val := cursor.Get("value")
+	err = t.each(func(val js.Value) bool {
 		match, err := checkConditions(val, q.Conditions)
 		if err != nil {
 			condErr = err
 			return false
 		}
 		if match {
-			matched = append(matched, matchRecord{val: val})
+			out = append(out, val)
 		}
 		return true
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if condErr != nil {
-		return 0, condErr
-	}
-
-	for _, item := range matched {
-		data, err := copyStored(item.val, fields)
-		if err != nil {
-			return 0, err
-		}
-
-		for i, col := range q.Columns {
-			if col == pkName {
-				newVal := q.Values[i]
-				if newVal == "" || newVal == nil || newVal == int(0) || newVal == int64(0) || newVal == float64(0) {
-					continue
-				}
-			}
-			jsVal, err := toJSValue(q.Values[i])
-			if err != nil {
-				return 0, err
-			}
-			data.Set(col, jsVal)
-		}
-
-		putReq := store.Call("put", data)
-		_, err = await.Request(putReq)
-		if err != nil {
-			if err.Error() != "" && (containsSubstring(err.Error(), jsConstraintError) || containsSubstring(err.Error(), jsUniquenessReq)) {
-				return 0, storage.Duplicate(err)
-			}
-			return 0, err
-		}
-	}
-
-	return int64(len(matched)), nil
+	return out, condErr
 }
 
-func (d *adapter) delete(getStore storeGetter, q storage.Query, m Model) (int64, error) {
-	store, err := getStore(q.Table, "readwrite")
-	if err != nil {
-		return 0, err
-	}
-
+func update(t table, q storage.Query, m model.Model) (int64, error) {
 	fields := m.Schema()
-	pkName := ""
-	for _, f := range fields {
-		if f.IsPK() {
-			pkName = f.Name
-			break
-		}
-	}
-
-	// If it is a simple single equality condition on the PK, we can delete by key directly.
-	if len(q.Conditions) == 1 && q.Conditions[0].Operator() == "=" && q.Conditions[0].Field() == pkName {
-		pkValue := q.Conditions[0].Value()
-		jsKey, err := toJSValue(pkValue)
-		if err != nil {
-			return 0, err
-		}
-
-		getReq := store.Call("get", jsKey)
-		val, err := await.Request(getReq)
-		if err != nil {
-			return 0, err
-		}
-		if !val.Truthy() || val.IsUndefined() {
-			return 0, nil
-		}
-
-		req := store.Call("delete", jsKey)
-		_, err = await.Request(req)
-		if err != nil {
-			return 0, err
-		}
-		return 1, nil
-	}
-
-	// Otherwise, find matching records using a cursor and delete them.
-	req := store.Call("openCursor")
-	var condErr error
-	var deletedCount int64 = 0
-
-	err = processCursorRequest(req, func(cursor js.Value) bool {
-		val := cursor.Get("value")
-
-		match, err := checkConditions(val, q.Conditions)
-		if err != nil {
-			condErr = err
-			return false
-		}
-
-		if match {
-			cursor.Call("delete")
-			deletedCount++
-		}
-
-		return true
-	})
-	if err != nil {
+	pk := pkOf(fields)
+	found, err := matching(t, q, pk)
+	if err != nil || len(found) == 0 {
 		return 0, err
 	}
-	if condErr != nil {
-		return 0, condErr
+	var w writes
+	for _, val := range found {
+		data, err := updated(val, q, fields, pk)
+		if err != nil {
+			return 0, err
+		}
+		w.puts = append(w.puts, data)
 	}
-	return deletedCount, nil
+	if err := t.write(w); err != nil {
+		return 0, err
+	}
+	return int64(len(found)), nil
 }
 
-func (d *adapter) readOne(getStore storeGetter, q storage.Query, m Model) error {
-	store, err := getStore(q.Table, "readonly")
-	if err != nil {
-		return err
+func remove(t table, q storage.Query, m model.Model) (int64, error) {
+	pk := pkOf(m.Schema())
+	found, err := matching(t, q, pk)
+	if err != nil || len(found) == 0 {
+		return 0, err
 	}
+	var w writes
+	for _, val := range found {
+		w.dels = append(w.dels, val.Get(pk))
+	}
+	if err := t.write(w); err != nil {
+		return 0, err
+	}
+	return int64(len(found)), nil
+}
 
-	fields := m.Schema()
-	pkName := ""
-	for _, f := range fields {
-		if f.IsPK() {
-			pkName = f.Name
-			break
+func readOne(t table, q storage.Query, m model.Model) error {
+	pk := pkOf(m.Schema())
+	if key, ok, err := byKey(q, pk); err == nil && ok {
+		if val, err := t.get(key); err == nil && !val.IsUndefined() && !val.IsNull() {
+			return mapResult(val, m)
 		}
+		// If not found by key, fall back to scanning.
 	}
-
-	// Attempt to get by key if simple condition on the PK.
-	if len(q.Conditions) == 1 && q.Conditions[0].Operator() == "=" && q.Conditions[0].Field() == pkName {
-		key := q.Conditions[0].Value()
-		jsKey, err := toJSValue(key)
-		if err == nil {
-			req := store.Call("get", jsKey)
-			result, err := await.Request(req)
-			if err == nil && result.Truthy() && !result.IsUndefined() {
-				return mapResult(result, m)
-			}
-		}
-		// If not found by key, fall back to cursor.
-	}
-
-	// Otherwise, iterate with cursor until first match
-	req := store.Call("openCursor")
 	var found bool
 	var condErr error
-
-	err = processCursorRequest(req, func(cursor js.Value) bool {
-		val := cursor.Get("value")
-
-		// Check conditions
+	err := t.each(func(val js.Value) bool {
 		match, err := checkConditions(val, q.Conditions)
 		if err != nil {
 			condErr = err
 			return false
 		}
-
 		if match {
-			// Found it
-			err := mapResult(val, m)
-			if err != nil {
-				condErr = err // propagate mapping error out
-			}
+			condErr = mapResult(val, m)
 			found = true
-			return false // Stop iteration
+			return false
 		}
-
-		return true // Continue iteration
+		return true
 	})
-
 	if err != nil {
 		return err
 	}
@@ -358,46 +255,34 @@ func (d *adapter) readOne(getStore storeGetter, q storage.Query, m Model) error 
 }
 
 type matchedItem struct {
-	model Model
+	model model.Model
 	val   js.Value
 }
 
-func (d *adapter) readAll(getStore storeGetter, q storage.Query, factory func() Model, each func(Model), eachJS func(js.Value)) error {
-	store, err := getStore(q.Table, "readonly")
-	if err != nil {
-		return err
-	}
-
-	req := store.Call("openCursor")
-
+func readAll(t table, q storage.Query, factory func() model.Model, each func(model.Model), eachJS func(js.Value)) error {
 	var matched []matchedItem
 	var condErr error
 
-	err = processCursorRequest(req, func(cursor js.Value) bool {
-		val := cursor.Get("value")
-
+	err := t.each(func(val js.Value) bool {
 		match, err := checkConditions(val, q.Conditions)
 		if err != nil {
 			condErr = err
 			return false
 		}
-
 		if match {
-			var newItem Model
+			var newItem model.Model
 			if factory != nil {
 				newItem = factory()
 				if newItem != nil {
-					err := mapResult(val, newItem)
-					if err != nil {
+					if err := mapResult(val, newItem); err != nil {
 						condErr = err
-						return true // Continue iteration
+						return true
 					}
 				}
 			}
 			matched = append(matched, matchedItem{model: newItem, val: val})
 		}
-
-		return true // Continue iteration
+		return true
 	})
 	if err != nil {
 		return err
@@ -408,7 +293,7 @@ func (d *adapter) readAll(getStore storeGetter, q storage.Query, factory func() 
 
 	// Apply OrderBy
 	if len(q.OrderBy) > 0 {
-		var sample Model
+		var sample model.Model
 		if factory != nil {
 			sample = factory()
 		} else if len(matched) > 0 {
@@ -419,7 +304,7 @@ func (d *adapter) readAll(getStore storeGetter, q storage.Query, factory func() 
 				for _, order := range q.OrderBy {
 					if f.Name == order.Column() {
 						switch f.Type.Storage() {
-						case FieldBlob:
+						case model.FieldBlob:
 							return fmt.Err("indexdb: order by blob column not supported")
 						}
 					}
@@ -509,7 +394,7 @@ func (d *adapter) readAll(getStore storeGetter, q storage.Query, factory func() 
 }
 
 // mapResult maps a JS value to a Model's pointers
-func mapResult(val js.Value, m Model) error {
+func mapResult(val js.Value, m model.Model) error {
 	fields := m.Schema()
 	ptrs := m.Pointers()
 
@@ -817,9 +702,9 @@ func hasSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }
 
-// copyStored copies a stored object into a new one, each schema field with its Go type, plus FieldTextSearch:
+// copyStored copies a stored object into a new one, each schema field with its Go type, plus model.FieldTextSearch:
 // an update then overlays the columns it names, so a column it does not name keeps its value.
-func copyStored(val js.Value, fields []Field) (js.Value, error) {
+func copyStored(val js.Value, fields []model.Field) (js.Value, error) {
 	data := js.Global().Get("Object").New()
 	for _, f := range fields {
 		jsVal := val.Get(f.Name)
@@ -827,15 +712,15 @@ func copyStored(val js.Value, fields []Field) (js.Value, error) {
 			continue
 		}
 		switch f.Type.Storage() {
-		case FieldText, FieldRaw:
+		case model.FieldText, model.FieldRaw:
 			data.Set(f.Name, jsVal.String())
-		case FieldInt:
+		case model.FieldInt:
 			data.Set(f.Name, int64(jsVal.Int()))
-		case FieldFloat:
+		case model.FieldFloat:
 			data.Set(f.Name, jsVal.Float())
-		case FieldBool:
+		case model.FieldBool:
 			data.Set(f.Name, jsVal.Bool())
-		case FieldBlob:
+		case model.FieldBlob:
 			n := jsVal.Get("length").Int()
 			b := make([]byte, n)
 			if n > 0 {
@@ -850,8 +735,8 @@ func copyStored(val js.Value, fields []Field) (js.Value, error) {
 			return js.Value{}, fmt.Err("indexdb: unsupported field type", f.Type.Storage().String(), "in column", f.Name)
 		}
 	}
-	if ts := val.Get(FieldTextSearch); !ts.IsUndefined() && !ts.IsNull() {
-		data.Set(FieldTextSearch, ts.String())
+	if ts := val.Get(model.FieldTextSearch); !ts.IsUndefined() && !ts.IsNull() {
+		data.Set(model.FieldTextSearch, ts.String())
 	}
 	return data, nil
 }

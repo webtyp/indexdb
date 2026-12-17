@@ -1,13 +1,14 @@
-//go:build wasm
-
-package indexdb
+// Package frontend is IndexedDB as a storage.Conn: the browser keeps a module's data on the device, the same
+// declarations the server keeps in SQL. Browser only (syscall/js); import it as indexdb "webtyp.com/indexdb/frontend".
+package frontend
 
 import (
 	"sync"
 	"syscall/js"
 
+	"webtyp.com/await"
 	"webtyp.com/fmt"
-	. "webtyp.com/model"
+	"webtyp.com/model"
 	"webtyp.com/storage"
 )
 
@@ -21,19 +22,23 @@ const (
 	errZeroModels      = dbError("indexdb: New requires at least one model")
 	errUpgradeBlocked  = dbError("indexdb: upgrade blocked by another open tab of this app; close it and reload")
 	errOpen            = dbError("indexdb: database open error")
+	errTxFinished      = dbError("indexdb: transaction already committed or rolled back")
 	duplicateModelText = "indexdb: duplicate model name "
+	deleteFailedText   = "indexdb: could not delete database "
 )
 
 type adapter struct {
 	dbName string
 	db     js.Value
-	tables []Model
+	tables []model.Model
 
 	compiler *compiler
 
 	initDone      chan struct{}
 	initOnce      sync.Once
 	initCompleted bool
+
+	txLock sync.Mutex // held by the BeginTx transaction running, so two never interleave their writes
 }
 
 // Exec implements storage.Executor
@@ -48,7 +53,7 @@ func (d *adapter) Exec(query string, args ...any) (storage.Result, error) {
 	if len(args) < 2 {
 		return storage.Affected(0), fmt.Err("missing model argument")
 	}
-	m, ok := args[1].(Model)
+	m, ok := args[1].(model.Model)
 	if !ok {
 		return storage.Affected(0), fmt.Err("invalid model type")
 	}
@@ -94,7 +99,7 @@ func copyPointers(dest, src []any) error {
 // simpleScanner implements storage.Scanner
 type simpleScanner struct {
 	err error
-	m   Model // populated by execute() before Scan is called; nil on an error path
+	m   model.Model // populated by execute() before Scan is called; nil on an error path
 }
 
 func (s *simpleScanner) Scan(dest ...any) error {
@@ -122,7 +127,7 @@ func (d *adapter) QueryRow(query string, args ...any) storage.Scanner {
 	if len(args) < 2 {
 		return &simpleScanner{err: fmt.Err("missing model argument")}
 	}
-	m, ok := args[1].(Model)
+	m, ok := args[1].(model.Model)
 	if !ok {
 		return &simpleScanner{err: fmt.Err("invalid model type")}
 	}
@@ -133,9 +138,9 @@ func (d *adapter) QueryRow(query string, args ...any) storage.Scanner {
 
 // simpleRows implements storage.Rows
 type simpleRows struct {
-	models []Model
+	models []model.Model
 	values []js.Value
-	fields []Field
+	fields []model.Field
 	idx    int
 }
 
@@ -178,25 +183,25 @@ func (r *simpleRows) Scan(dest ...any) error {
 		}
 
 		switch field.Type.Storage() {
-		case FieldText, FieldRaw:
+		case model.FieldText, model.FieldRaw:
 			if p, ok := destPtr.(*string); ok {
 				*p = jsVal.String()
 			}
-		case FieldInt:
+		case model.FieldInt:
 			if p, ok := destPtr.(*int64); ok {
 				*p = int64(jsVal.Int())
 			} else if p, ok := destPtr.(*int); ok {
 				*p = jsVal.Int()
 			}
-		case FieldFloat:
+		case model.FieldFloat:
 			if p, ok := destPtr.(*float64); ok {
 				*p = jsVal.Float()
 			}
-		case FieldBool:
+		case model.FieldBool:
 			if p, ok := destPtr.(*bool); ok {
 				*p = jsVal.Bool()
 			}
-		case FieldBlob:
+		case model.FieldBlob:
 			if p, ok := destPtr.(*[]byte); ok {
 				n := jsVal.Get("length").Int()
 				b := make([]byte, n)
@@ -236,27 +241,27 @@ func (d *adapter) Query(query string, args ...any) (storage.Rows, error) {
 	if len(args) < 2 {
 		return nil, fmt.Err("missing model argument")
 	}
-	m, ok := args[1].(Model)
+	m, ok := args[1].(model.Model)
 	if !ok {
 		return nil, fmt.Err("invalid model type")
 	}
 
-	var models []Model
+	var models []model.Model
 	var values []js.Value
-	var factory func() Model
+	var factory func() model.Model
 
 	if len(args) > 2 {
-		if f, ok := args[2].(func() Model); ok {
+		if f, ok := args[2].(func() model.Model); ok {
 			factory = f
 		}
 	}
 
-	var each func(Model)
+	var each func(model.Model)
 	var eachJS func(js.Value)
 
 	if factory != nil {
-		each = func(model Model) {
-			models = append(models, model)
+		each = func(mdl model.Model) {
+			models = append(models, mdl)
 		}
 	} else {
 		eachJS = func(val js.Value) {
@@ -280,14 +285,14 @@ func (d *adapter) Query(query string, args ...any) (storage.Rows, error) {
 // readFields is what a read returns, in order: the fields of the columns the query names, or the model's schema
 // when it names none. A named column outside the schema is FieldTextSearch, the one text column the framework
 // keeps outside every model (orm writes it, crud filters on it).
-func readFields(q storage.Query, m Model) []Field {
+func readFields(q storage.Query, m model.Model) []model.Field {
 	schema := m.Schema()
 	if len(q.Columns) == 0 {
 		return schema
 	}
-	out := make([]Field, len(q.Columns))
+	out := make([]model.Field, len(q.Columns))
 	for i, col := range q.Columns {
-		out[i] = Field{Name: col, Type: Text()}
+		out[i] = model.Field{Name: col, Type: model.Text()}
 		for _, f := range schema {
 			if f.Name == col {
 				out[i] = f
@@ -318,12 +323,12 @@ func newAdapter(dbName string) *adapter {
 // Compiler converts storage queries into engine instructions.
 type compiler struct{}
 
-func (c *compiler) Compile(q storage.Query, m Model) (storage.Plan, error) {
+func (c *compiler) Compile(q storage.Query, m model.Model) (storage.Plan, error) {
 	// Our adapter executes queries directly. We can pass the query and model as args in the plan.
 	return storage.Plan{Mode: q.Action, Query: "", Args: []any{q, m}}, nil
 }
 
-func (d *adapter) Compile(q storage.Query, m Model) (storage.Plan, error) {
+func (d *adapter) Compile(q storage.Query, m model.Model) (storage.Plan, error) {
 	return d.compiler.Compile(q, m)
 }
 
@@ -332,7 +337,7 @@ func errDuplicateModel(name string) error {
 }
 
 // New initializes the IndexedDB database and returns a storage.Conn instance.
-func New(name string, models ...Model) (storage.Conn, error) {
+func New(name string, models ...model.Model) (storage.Conn, error) {
 	if len(models) == 0 {
 		return nil, errZeroModels
 	}
@@ -357,7 +362,7 @@ func New(name string, models ...Model) (storage.Conn, error) {
 }
 
 // initialize initializes the IndexedDB database and creates object stores based on the provided structs.
-func (d *adapter) initialize(structTables ...Model) error {
+func (d *adapter) initialize(structTables ...model.Model) error {
 	d.tables = structTables
 
 	d.initDone = make(chan struct{})
@@ -479,7 +484,7 @@ func (d *adapter) tableExistInNames(names js.Value, name string) bool {
 }
 
 // createTable creates an IndexedDB object store from the model's Schema.
-func (d *adapter) createTable(m Model) error {
+func (d *adapter) createTable(m model.Model) error {
 	if d.initCompleted {
 		return fmt.Err("Dynamic table creation after initialization is not supported in IndexedDB adapter")
 	}
@@ -541,15 +546,175 @@ func (d *adapter) tableExist(tableName string) bool {
 	return false
 }
 
+// txBoundAdapter is a BeginTx transaction. IndexedDB cannot keep one of its own transactions open while Go waits on
+// anything else (WebCrypto, a timer, a read of another module: under goesm the waiting goroutine resumes outside the
+// transaction, which no longer accepts requests), so the writes stay here, in order, and Commit stores them all in
+// one IndexedDB transaction. Reads inside the transaction see its own writes over what is stored; reads outside it
+// see what is stored.
 type txBoundAdapter struct {
 	*adapter
-	tx       js.Value
-	done     chan error
-	finished bool // set once Commit or Rollback has actually run the JS call
+	pending  []pendingRow
+	finished bool // set once Commit or Rollback has run
 }
 
-func (t *txBoundAdapter) getTxStore(table, mode string) (js.Value, error) {
-	return t.adapter.storeFrom(t.tx, table)
+// pendingRow is the last write of one key in the transaction: val is the object to store, js.Undefined() when the
+// key is deleted.
+type pendingRow struct {
+	table string
+	key   string // keyText of jsKey
+	jsKey js.Value
+	val   js.Value
+}
+
+// keyText tells keys and indexed values apart by type and value, as IndexedDB compares them.
+func keyText(v js.Value) string {
+	return v.Type().String() + ":" + js.Global().Get("String").Invoke(v).String()
+}
+
+func (t *txBoundAdapter) find(table, key string) *pendingRow {
+	for i := range t.pending {
+		if t.pending[i].table == table && t.pending[i].key == key {
+			return &t.pending[i]
+		}
+	}
+	return nil
+}
+
+func (t *txBoundAdapter) set(table string, jsKey, val js.Value) {
+	key := keyText(jsKey)
+	if p := t.find(table, key); p != nil {
+		p.val = val
+		return
+	}
+	t.pending = append(t.pending, pendingRow{table: table, key: key, jsKey: jsKey, val: val})
+}
+
+// txTable is one table inside a BeginTx transaction.
+type txTable struct {
+	t      *txBoundAdapter
+	stored directTable
+	fields []model.Field
+	pk     string
+}
+
+func (t *txBoundAdapter) openTx(name string, fields []model.Field) (table, error) {
+	if t.finished {
+		return nil, errTxFinished
+	}
+	if err := t.hasStore(name); err != nil {
+		return nil, err
+	}
+	return txTable{t: t, stored: directTable{d: t.adapter, name: name}, fields: fields, pk: pkOf(fields)}, nil
+}
+
+func (tt txTable) get(key js.Value) (js.Value, error) {
+	if p := tt.t.find(tt.stored.name, keyText(key)); p != nil {
+		return p.val, nil
+	}
+	return tt.stored.get(key)
+}
+
+func (tt txTable) each(fn func(val js.Value) bool) error {
+	var seen []string
+	stopped := false
+	err := tt.stored.each(func(val js.Value) bool {
+		key := keyText(val.Get(tt.pk))
+		seen = append(seen, key)
+		if p := tt.t.find(tt.stored.name, key); p != nil {
+			if p.val.IsUndefined() {
+				return true
+			}
+			val = p.val
+		}
+		stopped = !fn(val)
+		return !stopped
+	})
+	if err != nil || stopped {
+		return err
+	}
+	for _, p := range tt.t.pending {
+		if p.table != tt.stored.name || p.val.IsUndefined() || contains(seen, p.key) {
+			continue
+		}
+		if !fn(p.val) {
+			return nil
+		}
+	}
+	return nil
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// write checks keys and unique columns at once, as IndexedDB would, and keeps the writes for Commit.
+func (tt txTable) write(w writes) error {
+	for _, v := range w.adds {
+		key := v.Get(tt.pk)
+		got, err := tt.get(key)
+		if err != nil {
+			return err
+		}
+		if !got.IsUndefined() && !got.IsNull() {
+			return storage.Duplicate(fmt.Err(jsConstraintError, tt.stored.name, tt.pk))
+		}
+		if err := tt.unique(v); err != nil {
+			return err
+		}
+		tt.t.set(tt.stored.name, key, v)
+	}
+	for _, v := range w.puts {
+		if err := tt.unique(v); err != nil {
+			return err
+		}
+		tt.t.set(tt.stored.name, v.Get(tt.pk), v)
+	}
+	for _, k := range w.dels {
+		tt.t.set(tt.stored.name, k, js.Undefined())
+	}
+	return nil
+}
+
+// unique answers storage.Duplicate when another row of the table, stored or written in this transaction, already
+// holds a value of a unique column of v.
+func (tt txTable) unique(v js.Value) error {
+	own := keyText(v.Get(tt.pk))
+	for _, f := range tt.fields {
+		if !f.IsUnique() || f.Name == tt.pk {
+			continue
+		}
+		val := v.Get(f.Name)
+		if val.IsUndefined() || val.IsNull() {
+			continue
+		}
+		want := keyText(val)
+		for _, p := range tt.t.pending {
+			if p.table == tt.stored.name && p.key != own && !p.val.IsUndefined() && keyText(p.val.Get(f.Name)) == want {
+				return storage.Duplicate(fmt.Err(jsConstraintError, tt.stored.name, f.Name))
+			}
+		}
+		store, err := tt.t.getStore(tt.stored.name, modeRead)
+		if err != nil {
+			return err
+		}
+		holder, err := await.Request(store.Call("index", f.Name).Call("getKey", val))
+		if err != nil {
+			return err
+		}
+		if holder.IsUndefined() || keyText(holder) == own {
+			continue
+		}
+		if p := tt.t.find(tt.stored.name, keyText(holder)); p != nil && (p.val.IsUndefined() || keyText(p.val.Get(f.Name)) != want) {
+			continue // that row leaves the value in this transaction
+		}
+		return storage.Duplicate(fmt.Err(jsConstraintError, tt.stored.name, f.Name))
+	}
+	return nil
 }
 
 func (t *txBoundAdapter) Exec(query string, args ...any) (storage.Result, error) {
@@ -563,12 +728,12 @@ func (t *txBoundAdapter) Exec(query string, args ...any) (storage.Result, error)
 	if len(args) < 2 {
 		return storage.Affected(0), fmt.Err("missing model argument")
 	}
-	m, ok := args[1].(Model)
+	m, ok := args[1].(model.Model)
 	if !ok {
 		return storage.Affected(0), fmt.Err("invalid model type")
 	}
 
-	affected, err := t.executeWithStore(t.getTxStore, q, m, nil, nil, nil)
+	affected, err := t.executeWithTable(t.openTx, q, m, nil, nil, nil)
 	return storage.Affected(affected), err
 }
 
@@ -583,12 +748,12 @@ func (t *txBoundAdapter) QueryRow(query string, args ...any) storage.Scanner {
 	if len(args) < 2 {
 		return &simpleScanner{err: fmt.Err("missing model argument")}
 	}
-	m, ok := args[1].(Model)
+	m, ok := args[1].(model.Model)
 	if !ok {
 		return &simpleScanner{err: fmt.Err("invalid model type")}
 	}
 
-	_, err := t.executeWithStore(t.getTxStore, q, m, nil, nil, nil)
+	_, err := t.executeWithTable(t.openTx, q, m, nil, nil, nil)
 	return &simpleScanner{err: err, m: m}
 }
 
@@ -603,27 +768,27 @@ func (t *txBoundAdapter) Query(query string, args ...any) (storage.Rows, error) 
 	if len(args) < 2 {
 		return nil, fmt.Err("missing model argument")
 	}
-	m, ok := args[1].(Model)
+	m, ok := args[1].(model.Model)
 	if !ok {
 		return nil, fmt.Err("invalid model type")
 	}
 
-	var models []Model
+	var models []model.Model
 	var values []js.Value
-	var factory func() Model
+	var factory func() model.Model
 
 	if len(args) > 2 {
-		if f, ok := args[2].(func() Model); ok {
+		if f, ok := args[2].(func() model.Model); ok {
 			factory = f
 		}
 	}
 
-	var each func(Model)
+	var each func(model.Model)
 	var eachJS func(js.Value)
 
 	if factory != nil {
-		each = func(model Model) {
-			models = append(models, model)
+		each = func(mdl model.Model) {
+			models = append(models, mdl)
 		}
 	} else {
 		eachJS = func(val js.Value) {
@@ -631,7 +796,7 @@ func (t *txBoundAdapter) Query(query string, args ...any) (storage.Rows, error) 
 		}
 	}
 
-	_, err := t.executeWithStore(t.getTxStore, q, m, factory, each, eachJS)
+	_, err := t.executeWithTable(t.openTx, q, m, factory, each, eachJS)
 	if err != nil {
 		return nil, err
 	}
@@ -644,89 +809,51 @@ func (t *txBoundAdapter) Query(query string, args ...any) (storage.Rows, error) 
 	}, nil
 }
 
-// BeginTx opens ONE IndexedDB transaction spanning every declared object store
-// and returns an executor bound to it. IndexedDB auto-commits a transaction as
-// soon as the event loop yields with no pending request, so the bound executor
-// must issue its requests back-to-back and must not await anything unrelated.
+// BeginTx starts a transaction over every table of the database. It waits while another transaction of this
+// connection runs; reads and writes outside it go on meanwhile and do not see its writes until Commit.
 func (d *adapter) BeginTx() (storage.TxBoundExecutor, error) {
 	if !d.db.Truthy() {
 		return nil, fmt.Err("Database not initialized")
 	}
-
-	storeNames := d.db.Get("objectStoreNames")
-	if !storeNames.Truthy() || storeNames.Get("length").Int() == 0 {
-		return nil, fmt.Err("No object stores found")
-	}
-
-	tx := d.db.Call("transaction", storeNames, "readwrite")
-	if !tx.Truthy() {
-		return nil, fmt.Err("Failed to create transaction")
-	}
-
-	txBound := &txBoundAdapter{
-		adapter: d,
-		tx:      tx,
-		done:    make(chan error, 1),
-	}
-
-	onComplete := js.FuncOf(func(this js.Value, args []js.Value) any {
-		select {
-		case txBound.done <- nil:
-		default:
-		}
-		return nil
-	})
-	onError := js.FuncOf(func(this js.Value, args []js.Value) any {
-		errVal := tx.Get("error")
-		errMsg := "transaction error"
-		if errVal.Truthy() {
-			errMsg = errVal.Get("message").String()
-		}
-		select {
-		case txBound.done <- fmt.Err("indexdb tx failed:", errMsg):
-		default:
-		}
-		return nil
-	})
-	onAbort := js.FuncOf(func(this js.Value, args []js.Value) any {
-		select {
-		case txBound.done <- fmt.Err("indexdb tx aborted"):
-		default:
-		}
-		return nil
-	})
-
-	tx.Call("addEventListener", "complete", onComplete)
-	tx.Call("addEventListener", "error", onError)
-	tx.Call("addEventListener", "abort", onAbort)
-
-	return txBound, nil
+	d.txLock.Lock()
+	return &txBoundAdapter{adapter: d}, nil
 }
 
-// Commit is a no-op if the transaction already finished (storage.TxBoundExecutor).
+// Commit stores every write of the transaction in one IndexedDB transaction: all of them or none. It is a no-op
+// once the transaction finished (storage.TxBoundExecutor).
 func (t *txBoundAdapter) Commit() error {
 	if t.finished {
 		return nil
 	}
 	t.finished = true
-	if commitFn := t.tx.Get("commit"); commitFn.Truthy() && !commitFn.IsUndefined() {
-		t.tx.Call("commit")
+	defer t.txLock.Unlock()
+	var list []tableWrite
+	for _, p := range t.pending {
+		i := 0
+		for i < len(list) && list[i].table != p.table {
+			i++
+		}
+		if i == len(list) {
+			list = append(list, tableWrite{table: p.table})
+		}
+		if p.val.IsUndefined() {
+			list[i].w.dels = append(list[i].w.dels, p.jsKey)
+		} else {
+			list[i].w.puts = append(list[i].w.puts, p.val)
+		}
 	}
-	return <-t.done
+	return t.apply(list)
 }
 
-// Rollback is a no-op if the transaction already finished (storage.TxBoundExecutor).
-// Without this check, `defer tx.Rollback()` right after a successful Commit — the
-// standard Go idiom, matching database/sql — calls tx.abort() on an IndexedDB
-// transaction that has already completed, which throws
-// "Failed to execute 'abort' on 'IDBTransaction': The transaction has finished."
+// Rollback drops the writes of the transaction; nothing reached IndexedDB. It is a no-op once the transaction
+// finished, so `defer tx.Rollback()` right after BeginTx is always correct (storage.TxBoundExecutor).
 func (t *txBoundAdapter) Rollback() error {
 	if t.finished {
 		return nil
 	}
 	t.finished = true
-	t.tx.Call("abort")
-	<-t.done
+	t.pending = nil
+	t.txLock.Unlock()
 	return nil
 }
 

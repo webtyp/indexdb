@@ -26,7 +26,7 @@ package main
 
 import (
 	. "webtyp.com/fmt"
-	"webtyp.com/indexdb"
+	indexdb "webtyp.com/indexdb/frontend"
 	"webtyp.com/orm"
 	"webtyp.com/model"
 )
@@ -71,6 +71,10 @@ func main() {
 	err = db.Query(&result).Where("ID").Eq("1").ReadOne()
 }
 ```
+
+## Transactions
+
+`BeginTx` keeps its writes on the side and `Commit` applies all of them in **one** readwrite IndexedDB transaction, issued without waiting on anything else. A native IndexedDB transaction closes as soon as the code awaits something that is not IndexedDB (WebCrypto for an encrypted field, a timer), so it cannot span Go code. Inside the transaction, reads see its own writes; outside, others see them only after `Commit`; `Rollback` stores nothing. One transaction runs at a time; duplicate primary keys and unique columns are reported when written (`storage.Duplicate`).
 
 ## Migration from old API
 
