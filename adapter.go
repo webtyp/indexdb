@@ -1,10 +1,11 @@
+
 // Package frontend is IndexedDB as a storage.Conn: the browser keeps a module's data on the device, the same
 // declarations the server keeps in SQL. Browser only (syscall/js); import it as indexdb "webtyp.com/indexdb/frontend".
-package frontend
+package indexdb
 
 import (
 	"sync"
-	"syscall/js"
+	"webtyp.com/js"
 
 	"webtyp.com/await"
 	"webtyp.com/fmt"
@@ -529,26 +530,6 @@ func (d *adapter) createTable(m model.Model) error {
 	return nil
 }
 
-// tableExist checks if a table exists in the database
-func (d *adapter) tableExist(tableName string) bool {
-	if !d.db.Truthy() {
-		return false
-	}
-	// Get the list of object store names from the database
-	objectStoreNames := d.db.Get("objectStoreNames")
-	length := objectStoreNames.Length()
-
-	// Iterate through the table names and check if the table already exists
-	for i := 0; i < length; i++ {
-		name := objectStoreNames.Index(i).String()
-		if name == tableName {
-			return true
-		}
-	}
-
-	return false
-}
-
 // txBoundAdapter is a BeginTx transaction. IndexedDB cannot keep one of its own transactions open while Go waits on
 // anything else (WebCrypto, a timer, a read of another module: under goesm the waiting goroutine resumes outside the
 // transaction, which no longer accepts requests), so the writes stay here, in order, and Commit stores them all in
@@ -571,7 +552,7 @@ type pendingRow struct {
 
 // keyText tells keys and indexed values apart by type and value, as IndexedDB compares them.
 func keyText(v js.Value) string {
-	return v.Type().String() + ":" + js.Global().Get("String").Invoke(v).String()
+	return fmt.Sprintf("%d:%s", int(v.Type()), js.Global().Get("String").Invoke(v).String())
 }
 
 func (t *txBoundAdapter) find(table, key string) *pendingRow {

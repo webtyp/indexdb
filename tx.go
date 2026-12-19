@@ -1,7 +1,8 @@
-package frontend
+
+package indexdb
 
 import (
-	"syscall/js"
+	"webtyp.com/js"
 
 	"webtyp.com/await"
 	"webtyp.com/fmt"
@@ -22,8 +23,7 @@ func processCursorRequest(req js.Value, onNext func(cursor js.Value) bool) error
 	var err error
 
 	// The same success callback runs for every step: 'continue' fires another success event on the same request.
-	var onSuccess js.Func
-	onSuccess = js.FuncOf(func(this js.Value, args []js.Value) any {
+	onSuccess := js.FuncOf(func(this js.Value, args []js.Value) any {
 		cursor := req.Get("result")
 		if !cursor.Truthy() {
 			close(done)

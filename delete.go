@@ -1,7 +1,8 @@
-package frontend
+
+package indexdb
 
 import (
-	"syscall/js"
+	"webtyp.com/js"
 
 	"webtyp.com/await"
 )

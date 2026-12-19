@@ -1,9 +1,10 @@
-package frontend
+
+package indexdb
 
 import (
 	"bytes"
 	"sort"
-	"syscall/js"
+	"webtyp.com/js"
 
 	"webtyp.com/jsvalue"
 
@@ -708,7 +709,7 @@ func copyStored(val js.Value, fields []model.Field) (js.Value, error) {
 	data := js.Global().Get("Object").New()
 	for _, f := range fields {
 		jsVal := val.Get(f.Name)
-		if jsVal.IsUndefined() {
+		if jsVal.IsUndefined() || jsVal.IsNull() {
 			continue
 		}
 		switch f.Type.Storage() {
