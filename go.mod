@@ -12,7 +12,7 @@ require (
 
 require (
 	webtyp.com/await v0.1.3
-	webtyp.com/js v0.1.14
+	webtyp.com/js v0.1.15
 )
 
 require webtyp.com/context v0.0.23 // indirect
