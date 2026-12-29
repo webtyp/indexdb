@@ -1,6 +1,6 @@
 
 // Package frontend is IndexedDB as a storage.Conn: the browser keeps a module's data on the device, the same
-// declarations the server keeps in SQL. Browser only (syscall/js); import it as indexdb "webtyp.com/indexdb/frontend".
+// declarations the server keeps in SQL. Browser only (syscall/js); import it as indexdb "webtyp.com/indexdb".
 package indexdb
 
 import (

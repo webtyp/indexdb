@@ -26,7 +26,7 @@ package main
 
 import (
 	. "webtyp.com/fmt"
-	indexdb "webtyp.com/indexdb/frontend"
+	indexdb "webtyp.com/indexdb"
 	"webtyp.com/orm"
 	"webtyp.com/model"
 )
