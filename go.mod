@@ -11,7 +11,7 @@ require (
 )
 
 require (
-	webtyp.com/await v0.1.3
+	webtyp.com/await v0.1.4
 	webtyp.com/js v0.1.15
 )
 
