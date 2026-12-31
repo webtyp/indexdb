@@ -7,7 +7,7 @@ require webtyp.com/fmt v1.0.6
 require (
 	webtyp.com/jsvalue v0.1.31
 	webtyp.com/model v0.3.3
-	webtyp.com/storage v0.3.2
+	webtyp.com/storage v0.3.3
 )
 
 require (
